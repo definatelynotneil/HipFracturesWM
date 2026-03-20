@@ -12,7 +12,8 @@ import warnings
 warnings.filterwarnings("ignore")  # suppress NumPy 2.0 compat warnings from older packages
 
 import os
-from io import StringIO
+import re
+from io import StringIO, BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -41,10 +42,12 @@ st.set_page_config(
 FINGERTIPS_BASE = "https://fingertips.phe.org.uk/api"
 
 # FINGERTIPS area type IDs (post-2022 NHS structure)
-AREA_ICB = 221        # Integrated Care Board
-AREA_REGION = 220     # NHS England Region
-AREA_COUNTY_UA = 202  # County & Unitary Authority (for housing/social indicators)
-AREA_DISTRICT = 101   # District & UA
+AREA_ICB = 221           # Integrated Care Board
+AREA_REGION = 220        # NHS England Region
+AREA_COUNTY_UA = 202     # County & Unitary Authority (pre-Apr 2023)
+AREA_COUNTY_UA_2021 = 302 # Counties & UAs (2020/21–2022/23) — some indicators only here
+AREA_COUNTY_UA_NEW = 502 # Counties & UAs (from Apr 2023) — newer indicators use this
+AREA_DISTRICT = 101      # District & UA
 
 HIP_FRACTURE_ID = 22401
 
@@ -53,7 +56,8 @@ HIP_FRACTURE_ID = 22401
 # shows a warning and moves on gracefully.
 RISK_INDICATORS: dict[str, dict] = {
     "Physically inactive adults (%)": {
-        "id": 93014,
+        "id": 93015,
+        "alt_ids": [93014],  # 93015 = Active Lives Survey; 93014 = older version
         "desc": "Adults doing <30 min moderate activity/week",
         "higher_is_worse": True,
     },
@@ -83,24 +87,14 @@ RISK_INDICATORS: dict[str, dict] = {
         "higher_is_worse": True,
     },
     "Alcohol-related hospital admissions (per 100k)": {
-        "id": 1245,
-        "desc": "Alcohol-related admissions (broad measure)",
+        "id": 93765,
+        "desc": "Admission episodes for alcohol-related conditions (broad measure, per 100k)",
         "higher_is_worse": True,
     },
     "Healthy life expectancy at 65 (years)": {
-        "id": 90362,
-        "desc": "Healthy life expectancy at age 65",
+        "id": 93505,
+        "desc": "Healthy life expectancy at age 65 (PHOF A01a)",
         "higher_is_worse": False,
-    },
-    "Loneliness — feeling lonely often/always (%)": {
-        "id": 93758,
-        "desc": "Adults reporting feeling lonely often/always",
-        "higher_is_worse": True,
-    },
-    "65+ living alone — single-person households (%)": {
-        "id": 93451,
-        "desc": "Older people living alone (census-derived)",
-        "higher_is_worse": False,  # not straightforwardly bad, but relevant context
     },
 }
 
@@ -110,7 +104,6 @@ HOUSING_INDICATORS: dict[str, dict] = {
     "Fuel poverty (% households)": {"id": 90360, "area_type": AREA_COUNTY_UA},
     "Homes with damp/disrepair — poor housing (% households)": {"id": 93264, "area_type": AREA_COUNTY_UA},
     "Overcrowded households (%)": {"id": 93262, "area_type": AREA_COUNTY_UA},
-    "Older people: social isolation indicator": {"id": 93758, "area_type": AREA_ICB},
 }
 
 # OpenPrescribing BNF codes (section level = 6 chars)
@@ -184,7 +177,28 @@ def _latest_values(
     if df.empty:
         return df
     if "Sex" in df.columns:
-        df = df[df["Sex"].str.strip() == sex]
+        df_sex = df[df["Sex"].str.strip() == sex]
+        if len(df_sex) < 5 and sex == "Persons":
+            # Indicator only has Male/Female rows (e.g. HLE at 65) — average them per area
+            df_mf = df[df["Sex"].str.strip().isin(["Male", "Female"])].copy()
+            if not df_mf.empty:
+                df_mf["Value"] = pd.to_numeric(df_mf.get("Value", pd.Series(dtype=float)), errors="coerce")
+                df_mf = df_mf[df_mf["Value"].notna()]
+                sort_col_mf = "Time period Sortable" if "Time period Sortable" in df_mf.columns else "Time period"
+                if sort_col_mf in df_mf.columns:
+                    df_mf = df_mf.sort_values(sort_col_mf, ascending=False)
+                df_mf = df_mf.drop_duplicates(subset=["Area Code", "Sex"])
+                agg = {"Value": "mean"}
+                for col in ["Area Name", "Parent Name", "Parent Code", "Area Type",
+                            "Time period", "Time period Sortable"]:
+                    if col in df_mf.columns:
+                        agg[col] = "first"
+                df = df_mf.groupby("Area Code", as_index=False).agg(agg)
+                df["Sex"] = "Male+Female avg"
+                if "Area Name" in df.columns:
+                    df["Area Name"] = df["Area Name"].apply(short_name)
+                return df.reset_index(drop=True)
+        df = df_sex
     if category_filter and "Category" in df.columns:
         # Cast to str to handle mixed-type columns before calling .str.strip()
         df = df[df["Category"].isna() | (df["Category"].astype(str).str.strip().isin(["", "nan"]))]
@@ -195,6 +209,8 @@ def _latest_values(
     if sort_col in df.columns:
         df = df.sort_values(sort_col, ascending=False)
     df = df.drop_duplicates(subset=["Area Code"])
+    if "Area Name" in df.columns:
+        df["Area Name"] = df["Area Name"].apply(short_name)
     return df.reset_index(drop=True)
 
 
@@ -224,6 +240,32 @@ def get_latest_area(indicator_id: int, area_type_id: int, sex: str = "Persons") 
     return _latest_values(raw, sex)
 
 
+def get_latest_best_geo(
+    indicator_id: int,
+    sex: str = "Persons",
+    extra_ids=None,
+):
+    """Return (df, geo_label) at the finest geography that yields ≥5 areas.
+
+    Tries ICB → County/UA → District/UA for each indicator_id in turn.
+    extra_ids is a list of fallback FINGERTIPS indicator IDs to try if the
+    primary id returns nothing at any level.
+    """
+    ids_to_try = [indicator_id] + (extra_ids or [])
+    for ind_id in ids_to_try:
+        for area_type, label in [
+            (AREA_ICB,            "ICB"),
+            (AREA_COUNTY_UA,      "County/UA"),
+            (AREA_COUNTY_UA_NEW,  "County/UA"),
+            (AREA_COUNTY_UA_2021, "County/UA"),
+            (AREA_DISTRICT,       "District/UA"),
+        ]:
+            df = get_latest_area(ind_id, area_type, sex)
+            if len(df) >= 5:
+                return df, label
+    return pd.DataFrame(), "not available"
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_op_sicbl(bnf_code: str) -> tuple[pd.DataFrame, str]:
     """Fetch prescribing data from OpenPrescribing with disk cache and fallback.
@@ -238,15 +280,44 @@ def fetch_op_sicbl(bnf_code: str) -> tuple[pd.DataFrame, str]:
         ("https://openprescribing.net/api/1.0/spending_by_ccg/", "CCG (legacy)"),
     ]
 
+    _OP_HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+        "Referer": "https://openprescribing.net/",
+    }
+
     last_error = ""
     for url, label in endpoints:
-        for verify in (True, False):          # retry without SSL verify if first attempt fails
+        try:
+            r = requests.get(
+                url,
+                params={"code": bnf_code, "format": "json"},
+                timeout=45,
+                headers=_OP_HEADERS,
+            )
+            r.raise_for_status()
+            data = r.json()
+            if not data:
+                continue
+            df = pd.DataFrame(data)
+            if "date" in df.columns:
+                df["date"] = pd.to_datetime(df["date"])
+            df.to_csv(cache_file, index=False)
+            return df, label
+        except requests.exceptions.SSLError as e:
+            # Only bypass SSL verification when the error is specifically SSL-related
+            last_error = str(e)
             try:
                 r = requests.get(
                     url,
                     params={"code": bnf_code, "format": "json"},
                     timeout=45,
-                    verify=verify,
+                    headers=_OP_HEADERS,
+                    verify=False,
                 )
                 r.raise_for_status()
                 data = r.json()
@@ -257,8 +328,10 @@ def fetch_op_sicbl(bnf_code: str) -> tuple[pd.DataFrame, str]:
                     df["date"] = pd.to_datetime(df["date"])
                 df.to_csv(cache_file, index=False)
                 return df, label
-            except Exception as e:
-                last_error = str(e)
+            except Exception as e2:
+                last_error = str(e2)
+        except Exception as e:
+            last_error = str(e)
 
     # Fall back to disk cache
     if cache_file.exists():
@@ -275,55 +348,114 @@ def fetch_op_sicbl(bnf_code: str) -> tuple[pd.DataFrame, str]:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_cqc_carehomes() -> pd.DataFrame:
-    """Fetch all care home locations from the CQC public API.
+    """Download the CQC Care Directory CSV from the CQC website.
 
-    Results are disk-cached; the full England dataset (~17k locations) is
-    fetched in pages of 1000 on first run and reused thereafter.
+    The CQC public API now returns 403; this function instead fetches the
+    weekly-updated CSV published at cqc.org.uk/about-us/transparency/using-cqc-data.
+    The processed result is disk-cached so subsequent loads are instant.
     """
     cache_file = _CACHE_DIR / "cqc_carehomes.csv"
     if cache_file.exists():
         try:
-            return pd.read_csv(cache_file)
+            return pd.read_csv(cache_file, low_memory=False)
         except Exception:
             pass
 
-    records, page, total = [], 1, None
-    while True:
-        try:
-            r = requests.get(
-                "https://api.cqc.org.uk/public/v1/locations",
-                params={"careHome": "Y", "perPage": 1000, "page": page},
-                timeout=30,
-                headers={"User-Agent": "PublicHealthDashboard/1.0"},
-            )
-            r.raise_for_status()
-            data = r.json()
-            locs = data.get("locations", [])
-            if not locs:
-                break
-            if total is None:
-                total = data.get("total", 0)
-            for loc in locs:
-                overall = ((loc.get("currentRatings") or {}).get("overall") or {})
-                records.append({
-                    "name":          loc.get("locationName") or loc.get("name", ""),
-                    "localAuthority": loc.get("localAuthority") or loc.get("localAuthorityName", ""),
-                    "region":        loc.get("region") or loc.get("onsRegion", ""),
-                    "numberOfBeds":  loc.get("numberOfBeds"),
-                    "rating":        overall.get("rating") or "Not yet inspected",
-                    "type":          loc.get("type") or loc.get("locationType", ""),
-                })
-            if total and len(records) >= total:
-                break
-            page += 1
-        except Exception:
-            break
+    _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-    if records:
+    # Scrape the transparency page to find the current ratings ODS URL
+    ods_url = None
+    try:
+        page_r = requests.get(
+            "https://www.cqc.org.uk/about-us/transparency/using-cqc-data",
+            timeout=30, headers=_HEADERS,
+        )
+        page_r.raise_for_status()
+        urls = re.findall(
+            r'https://www\.cqc\.org\.uk/sites/default/files/[^"\'<> ]+Latest_ratings\.ods',
+            page_r.text,
+        )
+        if urls:
+            ods_url = urls[0]
+    except Exception:
+        pass
+
+    if not ods_url:
+        return pd.DataFrame()
+
+    # Download the ratings ODS (~25 MB) — stream to handle SSL quirks
+    try:
+        import zipfile as _zipfile
+        from xml.etree import ElementTree as _ET
+
+        ods_r = requests.get(ods_url, timeout=180, headers=_HEADERS, verify=False, stream=True)
+        ods_r.raise_for_status()
+        ods_bytes = b"".join(ods_r.iter_content(65536))
+
+        z = _zipfile.ZipFile(BytesIO(ods_bytes))
+        with z.open("content.xml") as f:
+            tree = _ET.parse(f)
+
+        root = tree.getroot()
+        _ns = {
+            "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+            "text":  "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+        }
+
+        def _row_vals(row):
+            out = []
+            for c in row.findall("table:table-cell", _ns):
+                p = c.find(".//text:p", _ns)
+                val = p.text if p is not None else ""
+                out.append(val)
+                repeat = c.get("{urn:oasis:names:tc:opendocument:xmlns:table:1.0}number-columns-repeated")
+                if repeat and int(repeat) > 1:
+                    out.extend([val] * (int(repeat) - 1))
+            return out
+
+        sheets = root.findall(".//table:table", _ns)
+        # Sheet 1 = Locations (sheet 0 = README)
+        loc_sheet = next((s for s in sheets if "ocation" in (s.get("{urn:oasis:names:tc:opendocument:xmlns:table:1.0}name") or "")), sheets[1])
+        sheet_rows = loc_sheet.findall("table:table-row", _ns)
+
+        header = _row_vals(sheet_rows[0])
+        def _col(name):
+            try: return header.index(name)
+            except ValueError: return None
+
+        i_name = _col("Location Name")
+        i_care = _col("Care Home?")
+        i_la   = _col("Location Local Authority")
+        i_reg  = _col("Location Region")
+        i_dom  = _col("Domain")
+        i_rat  = _col("Latest Rating")
+
+        if None in (i_name, i_la, i_reg, i_dom, i_rat):
+            return pd.DataFrame()
+
+        records = []
+        for row in sheet_rows[1:]:
+            vals = _row_vals(row)
+            if len(vals) <= max(v for v in [i_name, i_care, i_la, i_reg, i_dom, i_rat] if v is not None):
+                continue
+            if (i_care is None or vals[i_care] == "Y") and vals[i_dom] == "Overall":
+                records.append({
+                    "name":           vals[i_name],
+                    "localAuthority": vals[i_la],
+                    "region":         vals[i_reg],
+                    "rating":         vals[i_rat] or "Not yet inspected",
+                    "numberOfBeds":   None,
+                })
+
+        if not records:
+            return pd.DataFrame()
+
         df = pd.DataFrame(records)
         df.to_csv(cache_file, index=False)
         return df
-    return pd.DataFrame()
+
+    except Exception:
+        return pd.DataFrame()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -350,12 +482,15 @@ def tag_wm(df: pd.DataFrame, name_col: str = "Area Name") -> pd.DataFrame:
 
 
 def short_name(name: str) -> str:
-    return (
-        name.replace("NHS ", "")
-            .replace(" Integrated Care Board", "")
-            .replace(" ICB", "")
-            .strip()
-    )
+    """Return a concise display name: strip [codes], 'NHS ' prefix,
+    shorten 'Integrated Care Board' → 'ICB'."""
+    if not isinstance(name, str):
+        return str(name)
+    name = re.sub(r"\s*\[.*?\]", "", name)                              # strip [area code]
+    name = name.replace("NHS ", "")                                     # strip NHS prefix
+    name = re.sub(r"\s+Integrated Care Board", " ICB", name, flags=re.IGNORECASE)
+    name = re.sub(r"\s+", " ", name)                                    # collapse double spaces
+    return name.strip()
 
 
 def correlation_summary(r: float, n: int) -> str:
@@ -494,12 +629,14 @@ with tab_ov:
         labels={"Value": "Rate per 100,000 (65+)", "Area Name": "ICB"},
         title=f"Top {n_show} ICBs — hip fracture admission rates ({period_label})",
     )
-    fig.add_vline(
-        x=england_avg,
-        line_dash="dash",
-        line_color="black",
-        annotation_text=f"England avg {england_avg:.1f}",
-        annotation_position="top right",
+    fig.add_vline(x=england_avg, line_dash="dash", line_color="black")
+    fig.add_annotation(
+        x=england_avg, y=1.01,
+        xref="x", yref="paper",
+        text=f"England avg: {england_avg:.1f}",
+        showarrow=False,
+        xanchor="left", yanchor="bottom",
+        font=dict(color="black", size=12),
     )
     fig.update_layout(
         height=max(420, n_show * 32),
@@ -605,30 +742,27 @@ with tab_rf:
     rf_info = RISK_INDICATORS[selected_rf]
 
     with st.spinner(f"Loading {selected_rf}…"):
-        rf_df_icb = get_latest_icb(rf_info["id"], sex_filter)
-        rf_df_la  = get_latest_area(rf_info["id"], AREA_COUNTY_UA, sex_filter)
-
-    # Decide which geography to use for the scatter: ICB preferred, LA as fallback
-    if len(rf_df_icb) >= 5:
-        rf_df      = rf_df_icb
-        geo_level  = "ICB"
-    elif len(rf_df_la) >= 5:
-        rf_df      = rf_df_la
-        geo_level  = "County / Unitary Authority"
-    else:
-        rf_df      = pd.DataFrame()
-        geo_level  = None
+        rf_df, geo_level = get_latest_best_geo(
+            rf_info["id"],
+            sex_filter,
+            extra_ids=rf_info.get("alt_ids"),
+        )
+        # Remap geo_level to a cleaner label used later in the scatter/bar logic
+        if geo_level == "ICB":
+            rf_df_for_scatter = True   # same geo as hip fractures → scatter possible
+        else:
+            rf_df_for_scatter = False
 
     if rf_df.empty:
         st.warning(
             f"No data found for **{selected_rf}** (FINGERTIPS indicator {rf_info['id']}) "
-            "at either ICB or local authority level."
+            "at ICB, County/UA, or District level."
         )
     else:
         rf_df     = tag_wm(rf_df)
         rf_period = rf_df["Time period"].iloc[0] if "Time period" in rf_df.columns else "latest"
 
-        if geo_level == "ICB":
+        if rf_df_for_scatter:
             # ── Scatter: risk factor vs hip fracture rate (same geography) ──
             merged = (
                 hip[["Area Code", "Area Name", "Value", "Is WM", "Region"]]
@@ -727,18 +861,15 @@ with tab_rf:
     st.markdown("---")
     st.subheader("Risk factor profile — all West Midlands ICBs (standardised)")
     st.markdown(
-        "Z-scores relative to the national ICB average. **Red = worse than average.** "
-        "Loaded on demand — click to expand."
+        "Z-scores relative to the national ICB average. **Red = worse than average.**"
     )
 
-    if st.button("Load heatmap", key="heatmap_btn"):
+    with st.spinner("Loading risk factor profile…"):
         factor_series: dict[str, pd.Series] = {
             "Hip fracture rate": hip.set_index("Area Name")["Value"]
         }
         prog = st.progress(0, text="Loading indicators…")
-        indicator_items = [
-            (k, v) for k, v in RISK_INDICATORS.items()
-        ]
+        indicator_items = list(RISK_INDICATORS.items())
         for i, (fname, finfo) in enumerate(indicator_items):
             fdf = get_latest_icb(finfo["id"], sex_filter)
             if not fdf.empty and "Area Name" in fdf.columns and "Value" in fdf.columns:
@@ -749,37 +880,37 @@ with tab_rf:
             )
         prog.empty()
 
-        combined_df = pd.DataFrame(factor_series)
-        wm_names = hip[hip["Is WM"]]["Area Name"].tolist()
-        wm_heat = combined_df[combined_df.index.isin(wm_names)].dropna(how="all", axis=0)
+    combined_df = pd.DataFrame(factor_series)
+    wm_names = hip[hip["Is WM"]]["Area Name"].tolist()
+    wm_heat = combined_df[combined_df.index.isin(wm_names)].dropna(how="all", axis=0)
 
-        if len(wm_heat) >= 2:
-            z = (wm_heat - combined_df.mean()) / combined_df.std()
-            z = z.dropna(how="all", axis=1)
-            z.index = z.index.map(short_name)
-            z.columns = [c.replace(" — ", "\n").replace("(%)", "").replace("(per 100k)", "") for c in z.columns]
+    if len(wm_heat) >= 2:
+        z = (wm_heat - combined_df.mean()) / combined_df.std()
+        z = z.dropna(how="all", axis=1)
+        z.index = z.index.map(short_name)
+        z.columns = [c.replace(" — ", "\n").replace("(%)", "").replace("(per 100k)", "") for c in z.columns]
 
-            fig_heat = px.imshow(
-                z.T,
-                color_continuous_scale="RdYlGn_r",
-                aspect="auto",
-                text_auto=".1f",
-                labels={"x": "ICB", "y": "Indicator", "color": "Z-score"},
-                title="Standardised risk factor profile — West Midlands ICBs",
-            )
-            fig_heat.update_layout(
-                height=420,
-                coloraxis_colorbar_title="Z-score",
-                xaxis_tickangle=-30,
-            )
-            st.plotly_chart(fig_heat, use_container_width=True)
-            st.caption(
-                "Positive Z-score = above national ICB average. "
-                "For most indicators here, higher = worse (red). "
-                "Healthy life expectancy is inverted (lower = worse)."
-            )
-        else:
-            st.warning("Not enough data to build the heatmap.")
+        fig_heat = px.imshow(
+            z.T,
+            color_continuous_scale="RdYlGn_r",
+            aspect="auto",
+            text_auto=".1f",
+            labels={"x": "ICB", "y": "Indicator", "color": "Z-score"},
+            title="Standardised risk factor profile — West Midlands ICBs",
+        )
+        fig_heat.update_layout(
+            height=420,
+            coloraxis_colorbar_title="Z-score",
+            xaxis_tickangle=-30,
+        )
+        st.plotly_chart(fig_heat, use_container_width=True)
+        st.caption(
+            "Positive Z-score = above national ICB average. "
+            "For most indicators here, higher = worse (red). "
+            "Healthy life expectancy is inverted (lower = worse)."
+        )
+    else:
+        st.warning("Not enough data to build the heatmap.")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1020,9 +1151,9 @@ with tab_housing:
                 st.info(correlation_summary(r_dep, len(dep_merged)))
 
     with h_col2:
-        st.markdown("#### Fuel poverty (County/UA level)")
+        st.markdown("#### Fuel poverty")
         with st.spinner("Loading fuel poverty data…"):
-            fuel_df = get_latest_area(90360, AREA_COUNTY_UA, sex_filter)
+            fuel_df, fuel_geo = get_latest_best_geo(90360, sex_filter)
         if fuel_df.empty:
             st.warning("Fuel poverty data not available.")
         else:
@@ -1032,7 +1163,7 @@ with tab_housing:
                 fuel_sorted, x="Value", y="Area Name",
                 color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
                 labels={"Value": "Fuel poverty (%)", "Area Name": "Area"},
-                title="Fuel poverty — top 40 County/UA areas",
+                title=f"Fuel poverty — top 40 {fuel_geo}s",
             )
             fig_fuel.update_layout(
                 height=max(420, len(fuel_sorted) * 28),
@@ -1040,28 +1171,22 @@ with tab_housing:
                 legend_title_text="", margin=dict(l=200),
             )
             st.plotly_chart(fig_fuel, use_container_width=True)
-            st.caption("Source: FINGERTIPS (OHID/UKHSA) — indicator 90360 (fuel poverty). County/UA level.")
+            st.caption(f"Source: FINGERTIPS (OHID/UKHSA) — indicator 90360 (fuel poverty). {fuel_geo} level.")
 
     # ── Section 2: Housing quality ────────────────────────────────────────────
     st.markdown("---")
     st.markdown("### Housing quality & overcrowding")
 
     hq_options = {
-        "Overcrowded households (%)": 93262,
         "Adults with depression (% — social isolation proxy)": 848,
-        "Healthy life expectancy at 65 (years)": 90362,
+        "Healthy life expectancy at 65 (years)": 93505,
         "Permanent admissions to residential/nursing care (per 100k 65+)": 92313,
     }
     hq_sel = st.selectbox("Indicator", list(hq_options.keys()), key="hq_sel")
     hq_id = hq_options[hq_sel]
 
     with st.spinner(f"Loading {hq_sel}…"):
-        # Try ICB first, fall back to County/UA
-        hq_df = get_latest_icb(hq_id, sex_filter)
-        hq_geo = "ICB"
-        if len(hq_df) < 5:
-            hq_df = get_latest_area(hq_id, AREA_COUNTY_UA, sex_filter)
-            hq_geo = "County / Unitary Authority"
+        hq_df, hq_geo = get_latest_best_geo(hq_id, sex_filter)
 
     if hq_df.empty:
         st.warning(f"No data available for '{hq_sel}' (indicator {hq_id}).")
@@ -1131,55 +1256,128 @@ with tab_housing:
     with alone_col2:
         st.markdown("#### ONS Census 2021 — single-person households (65+)")
         st.markdown(
-            "The ONS publishes household composition by age at local authority level "
-            "from Census 2021. The Nomis API provides this programmatically:"
+            "Household composition by age from Census 2021 (TS003), "
+            "lower-tier local authority level."
         )
+
+        nomis_cache = _CACHE_DIR / "nomis_hhcomp_65plus.csv"
+
+        @st.cache_data(ttl=86400, show_spinner=False)
+        def fetch_nomis_hhcomp() -> pd.DataFrame:
+            """Fetch Census 2021 TS003 one-person households aged 66+ from Nomis.
+
+            Tries NM_2072_1 (TS003) then NM_2084_1 (TS011) as fallback.
+            Uses bulk-download format without a `select` filter so the
+            response always has all columns even if variable codes differ.
+            """
+            # Candidate URLs: dataset NM_2072_1 is TS003 (Household composition)
+            # Variable c2021_hhcomp_15=1 selects "One-person household" total;
+            # if that yields nothing try c2021_hhcomp_12=7 (Aged 66+)
+            candidates = [
+                (
+                    "https://www.nomisweb.co.uk/api/v01/dataset/NM_2072_1.data.csv"
+                    "?geography=TYPE464&c2021_hhcomp_15=1&measures=20100",
+                    "TS003/NM_2072_1 (one-person households, all ages)",
+                ),
+                (
+                    "https://www.nomisweb.co.uk/api/v01/dataset/NM_2072_1.data.csv"
+                    "?geography=TYPE464&measures=20100",
+                    "TS003/NM_2072_1 (all household types)",
+                ),
+                (
+                    "https://www.nomisweb.co.uk/api/v01/dataset/NM_2084_1.data.csv"
+                    "?geography=TYPE464&measures=20100",
+                    "NM_2084_1 (all categories)",
+                ),
+            ]
+            for url, desc in candidates:
+                try:
+                    r = requests.get(url, timeout=45)
+                    r.raise_for_status()
+                    if not r.text.strip():
+                        continue
+                    df = pd.read_csv(StringIO(r.text))
+                    if df.empty or len(df.columns) == 0:
+                        continue
+                    df.columns = [c.strip().upper() for c in df.columns]
+                    return df
+                except Exception:
+                    continue
+            return pd.DataFrame()
+
         with st.spinner("Fetching Census 2021 household composition from Nomis…"):
-            # TS007A: Age by sex — used with TS003 household composition
-            # Nomis dataset NM_2084_1 = Census 2021 household composition (TS003)
-            nomis_url = (
-                "https://www.nomisweb.co.uk/api/v01/dataset/NM_2084_1.data.csv"
-                "?geography=TYPE464"          # lower-tier local authority
-                "&c2021_hhcomp_12=7"          # One-person household: Aged 66+
-                "&measures=20100"             # Count
-                "&select=geography_name,obs_value"
+            # Use disk cache if available
+            if nomis_cache.exists():
+                nomis_raw = pd.read_csv(nomis_cache)
+                nomis_raw.columns = [c.strip().upper() for c in nomis_raw.columns]
+            else:
+                nomis_raw = fetch_nomis_hhcomp()
+                if not nomis_raw.empty:
+                    nomis_raw.to_csv(nomis_cache, index=False)
+
+        if nomis_raw.empty:
+            st.info(
+                "Census 2021 data could not be fetched automatically from Nomis. "
+                "To add this data manually: download table TS003 from "
+                "[ONS Nomis](https://www.nomisweb.co.uk) → save as "
+                f"`{nomis_cache.name}` in the `cache/` folder, then refresh."
             )
-            try:
-                nomis_r = requests.get(nomis_url, timeout=30)
-                nomis_r.raise_for_status()
-                nomis_df = pd.read_csv(StringIO(nomis_r.text))
-                nomis_df.columns = [c.strip() for c in nomis_df.columns]
-                # Rename to standard cols
-                name_col = [c for c in nomis_df.columns if "name" in c.lower()]
-                val_col  = [c for c in nomis_df.columns if "obs" in c.lower() or "value" in c.lower()]
-                if name_col and val_col:
-                    nomis_df = nomis_df.rename(columns={name_col[0]: "Area Name", val_col[0]: "Value"})
-                    nomis_df["Value"] = pd.to_numeric(nomis_df["Value"], errors="coerce")
-                    nomis_df = nomis_df[nomis_df["Value"].notna()]
-                    nomis_df = tag_wm(nomis_df)
-                    top_nomis = nomis_df.sort_values("Value", ascending=False).head(40)
-                    fig_nomis = px.bar(
-                        top_nomis, x="Value", y="Area Name",
-                        color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
-                        labels={"Value": "Single-person households aged 66+ (count)", "Area Name": "LA"},
-                        title="Single-person households aged 66+ — top 40 LAs",
-                    )
-                    fig_nomis.update_layout(
-                        height=max(420, len(top_nomis) * 28),
-                        yaxis_categoryorder="total ascending",
-                        legend_title_text="", margin=dict(l=220),
-                    )
-                    st.plotly_chart(fig_nomis, use_container_width=True)
-                    st.caption(
-                        "Source: ONS Census 2021 (TS003 via Nomis) — one-person households aged 66+. "
-                        "Lower-tier local authority level."
-                    )
-                else:
-                    raise ValueError("Unexpected column names")
-            except Exception as e:
+        else:
+            # Find geography name column — check standard API names first, then
+            # the manual-download format which uses a plain "Area" or "Geography" column
+            cols_upper = {c: c.upper() for c in nomis_raw.columns}
+            name_col = next(
+                (c for c in nomis_raw.columns if "GEOGRAPHY_NAME" in cols_upper[c]
+                 or (cols_upper[c].startswith("GEO") and "NAME" in cols_upper[c])),
+                next(
+                    (c for c in nomis_raw.columns if cols_upper[c] in ("AREA", "GEOGRAPHY", "LA_NAME")),
+                    next((c for c in nomis_raw.columns if "NAME" in cols_upper[c]), None),
+                ),
+            )
+            # Find value column — standard API uses OBS_VALUE; manual downloads often use a year ("2021")
+            val_col = next(
+                (c for c in nomis_raw.columns if "OBS_VALUE" in cols_upper[c]),
+                next(
+                    (c for c in nomis_raw.columns if re.match(r"^\d{4}$", str(c))),
+                    next((c for c in nomis_raw.columns if "VALUE" in cols_upper[c] or "OBS" in cols_upper[c]), None),
+                ),
+            )
+            if name_col and val_col:
+                nomis_df = nomis_raw[[name_col, val_col]].copy()
+                nomis_df.columns = ["Area Name", "Value"]
+                # Strip geography prefixes like "lacu2023:" added by some Nomis downloads
+                nomis_df["Area Name"] = nomis_df["Area Name"].str.replace(
+                    r"^[a-z]+\d+:", "", regex=True
+                ).apply(short_name)
+                # Parse comma-formatted numbers (e.g. "40,930")
+                nomis_df["Value"] = (
+                    nomis_df["Value"].astype(str).str.replace(",", "", regex=False)
+                )
+                nomis_df["Value"] = pd.to_numeric(nomis_df["Value"], errors="coerce")
+                nomis_df = nomis_df[nomis_df["Value"].notna()]
+                nomis_df = tag_wm(nomis_df)
+                top_nomis = nomis_df.sort_values("Value", ascending=False).head(40)
+                fig_nomis = px.bar(
+                    top_nomis, x="Value", y="Area Name",
+                    color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
+                    labels={"Value": "Count", "Area Name": "LA"},
+                    title="Single-person households (Census 2021) — top 40 LAs",
+                )
+                fig_nomis.update_layout(
+                    height=max(420, len(top_nomis) * 28),
+                    yaxis_categoryorder="total ascending",
+                    legend_title_text="", margin=dict(l=220),
+                )
+                st.plotly_chart(fig_nomis, use_container_width=True)
+                st.caption(
+                    "Source: ONS Census 2021 (TS003 via Nomis) — one-person households. "
+                    "Lower-tier local authority level."
+                )
+            else:
                 st.info(
-                    f"Could not fetch Census 2021 data automatically ({str(e)[:80]}). "
-                    "Download manually from [ONS Nomis — TS003](https://www.nomisweb.co.uk)."
+                    "Census 2021 data downloaded but column layout was unexpected. "
+                    f"Columns found: {', '.join(nomis_raw.columns[:8])}. "
+                    "Please check the Nomis data format."
                 )
 
     # ── Section 4: CQC care home data ────────────────────────────────────────
@@ -1187,113 +1385,107 @@ with tab_housing:
     st.markdown("### Care home provision & quality (CQC)")
     st.markdown(
         "Poor-quality care homes and low bed availability may increase hip fracture risk. "
-        "Data from the CQC public API — **first load fetches ~17,000 locations and caches to disk** "
+        "Data from the CQC Care Directory (cqc.org.uk) — **first load downloads ~18 MB and caches to disk** "
         "(subsequent loads are instant)."
     )
 
-    if st.button("Load CQC care home data", key="cqc_btn"):
-        with st.spinner("Fetching care home data from CQC API (this may take ~30 seconds on first run)…"):
-            cqc_df = fetch_cqc_carehomes()
+    with st.spinner("Loading CQC care home data (first run downloads ~18 MB)…"):
+        cqc_df = fetch_cqc_carehomes()
 
-        if cqc_df.empty:
-            st.warning(
-                "Could not fetch CQC data. The API may be temporarily unavailable. "
-                "Try again — data is disk-cached once loaded."
-            )
-        else:
-            cqc_df = cqc_df.copy()
-            cqc_df["Is WM"] = cqc_df["localAuthority"].str.contains(WM_PATTERN, case=False, na=False) | \
-                              cqc_df["region"].str.contains("West Midlands", case=False, na=False)
-            cqc_df["Area"] = cqc_df["Is WM"].map({True: "West Midlands", False: "Other England"})
-
-            # Normalise ratings
-            rating_order = ["Outstanding", "Good", "Requires improvement", "Inadequate", "Not yet inspected"]
-            cqc_df["rating"] = cqc_df["rating"].fillna("Not yet inspected")
-
-            cqc_col1, cqc_col2 = st.columns(2)
-
-            with cqc_col1:
-                st.markdown("#### Ratings distribution — WM vs England")
-                rating_counts = (
-                    cqc_df.groupby(["Area", "rating"]).size()
-                    .reset_index(name="count")
-                )
-                # % within each area group
-                totals = rating_counts.groupby("Area")["count"].transform("sum")
-                rating_counts["pct"] = rating_counts["count"] / totals * 100
-                rating_counts["rating"] = pd.Categorical(rating_counts["rating"], categories=rating_order, ordered=True)
-                rating_counts = rating_counts.sort_values("rating")
-
-                fig_ratings = px.bar(
-                    rating_counts,
-                    x="pct", y="Area", color="rating",
-                    orientation="h", barmode="stack",
-                    color_discrete_map={
-                        "Outstanding":          "#1a7741",
-                        "Good":                 "#78c15a",
-                        "Requires improvement": "#f5a623",
-                        "Inadequate":           "#d0021b",
-                        "Not yet inspected":    "#aaaaaa",
-                    },
-                    labels={"pct": "% of care homes", "Area": "", "rating": "CQC rating"},
-                    title="CQC ratings — West Midlands vs England",
-                )
-                fig_ratings.update_layout(height=280, legend_title_text="")
-                st.plotly_chart(fig_ratings, use_container_width=True)
-                st.caption("Source: CQC public API (api.cqc.org.uk). Care home locations, all England.")
-
-            with cqc_col2:
-                st.markdown("#### % homes rated Good or Outstanding by LA (WM)")
-                wm_cqc = cqc_df[cqc_df["Is WM"]].copy()
-                if not wm_cqc.empty:
-                    wm_cqc["good_outstanding"] = wm_cqc["rating"].isin(["Outstanding", "Good"])
-                    la_summary = (
-                        wm_cqc.groupby("localAuthority")
-                        .agg(total=("rating", "count"),
-                             good_pct=("good_outstanding", lambda x: x.mean() * 100),
-                             total_beds=("numberOfBeds", "sum"))
-                        .reset_index()
-                        .sort_values("good_pct", ascending=True)
-                    )
-                    fig_la_cqc = px.bar(
-                        la_summary, x="good_pct", y="localAuthority",
-                        orientation="h",
-                        color_discrete_sequence=[WM_COLOUR],
-                        hover_data={"total": True, "total_beds": True},
-                        labels={"good_pct": "% rated Good/Outstanding", "localAuthority": "Local Authority",
-                                "total": "No. of homes", "total_beds": "Total beds"},
-                        title="Care home quality — West Midlands LAs",
-                    )
-                    fig_la_cqc.update_layout(
-                        height=max(320, len(la_summary) * 30),
-                        yaxis_categoryorder="total ascending",
-                        margin=dict(l=180),
-                    )
-                    st.plotly_chart(fig_la_cqc, use_container_width=True)
-                    st.caption("Source: CQC public API. West Midlands care homes only.")
-                else:
-                    st.info("No West Midlands care homes identified — check area name matching.")
-
-            # Beds per LA summary table
-            st.markdown("**West Midlands care home summary by local authority:**")
-            if not wm_cqc.empty:
-                wm_summary_tbl = (
-                    wm_cqc.groupby("localAuthority")
-                    .agg(
-                        Homes=("rating", "count"),
-                        Beds=("numberOfBeds", "sum"),
-                        Outstanding=("rating", lambda x: (x == "Outstanding").sum()),
-                        Good=("rating", lambda x: (x == "Good").sum()),
-                        Requires_improvement=("rating", lambda x: (x == "Requires improvement").sum()),
-                        Inadequate=("rating", lambda x: (x == "Inadequate").sum()),
-                    )
-                    .reset_index()
-                    .rename(columns={"localAuthority": "Local Authority", "Requires_improvement": "Requires improvement"})
-                    .sort_values("Homes", ascending=False)
-                )
-                st.dataframe(wm_summary_tbl, use_container_width=True)
+    if cqc_df.empty:
+        st.warning(
+            "Could not fetch CQC data. The CQC website may be temporarily unavailable. "
+            "Try refreshing — data is disk-cached once loaded."
+        )
     else:
-        st.info("Click the button above to load CQC care home data (disk-cached after first load).")
+        cqc_df = cqc_df.copy()
+        cqc_df["Is WM"] = cqc_df["localAuthority"].str.contains(WM_PATTERN, case=False, na=False) | \
+                          cqc_df["region"].str.contains("West Midlands", case=False, na=False)
+        cqc_df["Area"] = cqc_df["Is WM"].map({True: "West Midlands", False: "Other England"})
+
+        rating_order = ["Outstanding", "Good", "Requires improvement", "Inadequate", "Not yet inspected"]
+        cqc_df["rating"] = cqc_df["rating"].fillna("Not yet inspected")
+
+        cqc_col1, cqc_col2 = st.columns(2)
+
+        with cqc_col1:
+            st.markdown("#### Ratings distribution — WM vs England")
+            rating_counts = (
+                cqc_df.groupby(["Area", "rating"]).size()
+                .reset_index(name="count")
+            )
+            totals = rating_counts.groupby("Area")["count"].transform("sum")
+            rating_counts["pct"] = rating_counts["count"] / totals * 100
+            rating_counts["rating"] = pd.Categorical(rating_counts["rating"], categories=rating_order, ordered=True)
+            rating_counts = rating_counts.sort_values("rating")
+            fig_ratings = px.bar(
+                rating_counts,
+                x="pct", y="Area", color="rating",
+                orientation="h", barmode="stack",
+                color_discrete_map={
+                    "Outstanding":          "#1a7741",
+                    "Good":                 "#78c15a",
+                    "Requires improvement": "#f5a623",
+                    "Inadequate":           "#d0021b",
+                    "Not yet inspected":    "#aaaaaa",
+                },
+                labels={"pct": "% of care homes", "Area": "", "rating": "CQC rating"},
+                title="CQC ratings — West Midlands vs England",
+            )
+            fig_ratings.update_layout(height=280, legend_title_text="")
+            st.plotly_chart(fig_ratings, use_container_width=True)
+            st.caption("Source: CQC Care Directory (cqc.org.uk). Care home locations, all England.")
+
+        wm_cqc = cqc_df[cqc_df["Is WM"]].copy()
+        with cqc_col2:
+            st.markdown("#### % homes rated Good or Outstanding by LA (WM)")
+            if not wm_cqc.empty:
+                wm_cqc["good_outstanding"] = wm_cqc["rating"].isin(["Outstanding", "Good"])
+                has_beds = "numberOfBeds" in wm_cqc.columns and wm_cqc["numberOfBeds"].notna().any()
+                agg_dict = {"total": ("rating", "count"), "good_pct": ("good_outstanding", lambda x: x.mean() * 100)}
+                if has_beds:
+                    agg_dict["total_beds"] = ("numberOfBeds", "sum")
+                la_summary = (
+                    wm_cqc.groupby("localAuthority").agg(**agg_dict)
+                    .reset_index().sort_values("good_pct", ascending=True)
+                )
+                fig_la_cqc = px.bar(
+                    la_summary, x="good_pct", y="localAuthority",
+                    orientation="h",
+                    color_discrete_sequence=[WM_COLOUR],
+                    hover_data={"total": True, "total_beds": True} if has_beds else {"total": True},
+                    labels={"good_pct": "% rated Good/Outstanding", "localAuthority": "Local Authority",
+                            "total": "No. of homes", "total_beds": "Total beds"},
+                    title="Care home quality — West Midlands LAs",
+                )
+                fig_la_cqc.update_layout(
+                    height=max(320, len(la_summary) * 30),
+                    yaxis_categoryorder="total ascending",
+                    margin=dict(l=180),
+                )
+                st.plotly_chart(fig_la_cqc, use_container_width=True)
+                st.caption("Source: CQC Care Directory. West Midlands care homes only.")
+            else:
+                st.info("No West Midlands care homes identified — check area name matching.")
+
+        st.markdown("**West Midlands care home summary by local authority:**")
+        if not wm_cqc.empty:
+            summary_agg = dict(
+                Homes=("rating", "count"),
+                Outstanding=("rating", lambda x: (x == "Outstanding").sum()),
+                Good=("rating", lambda x: (x == "Good").sum()),
+                Requires_improvement=("rating", lambda x: (x == "Requires improvement").sum()),
+                Inadequate=("rating", lambda x: (x == "Inadequate").sum()),
+            )
+            if "numberOfBeds" in wm_cqc.columns and wm_cqc["numberOfBeds"].notna().any():
+                summary_agg["Beds"] = ("numberOfBeds", "sum")
+            wm_summary_tbl = (
+                wm_cqc.groupby("localAuthority").agg(**summary_agg)
+                .reset_index()
+                .rename(columns={"localAuthority": "Local Authority", "Requires_improvement": "Requires improvement"})
+                .sort_values("Homes", ascending=False)
+            )
+            st.dataframe(wm_summary_tbl, use_container_width=True)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
