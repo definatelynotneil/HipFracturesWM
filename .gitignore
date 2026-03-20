@@ -17,11 +17,15 @@ env/
 .DS_Store
 Thumbs.db
 
-# Data caches
-*.csv
+# Data caches — exclude raw/large files but commit the pre-fetched app cache
 *.parquet
 *.feather
 data/
+
+# Allow the app's cache directory to be committed so the dashboard works
+# without hitting external APIs on first load
+!cache/
+!cache/*.csv
 
 # IDEs
 .vscode/
