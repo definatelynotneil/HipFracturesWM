@@ -125,6 +125,8 @@ WM_KEYWORDS = [
     "West Midlands", "Birmingham", "Solihull", "Black Country",
     "Coventry", "Warwickshire", "Herefordshire", "Worcestershire",
     "Shropshire", "Staffordshire", "Stoke",
+    # Metropolitan district LAs not captured by the above
+    "Dudley", "Sandwell", "Walsall", "Wolverhampton", "Telford",
 ]
 WM_PATTERN = "|".join(WM_KEYWORDS)
 
@@ -223,18 +225,105 @@ def get_latest_area(indicator_id: int, area_type_id: int, sex: str = "Persons") 
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_op_sicbl(bnf_code: str) -> pd.DataFrame:
-    """Fetch monthly prescribing data by Sub-ICB Location from OpenPrescribing."""
-    url = f"https://openprescribing.net/api/1.0/spending_by_sicbl/?code={bnf_code}&format=json"
-    try:
-        r = requests.get(url, timeout=45)
-        r.raise_for_status()
-        df = pd.DataFrame(r.json())
-        if "date" in df.columns:
-            df["date"] = pd.to_datetime(df["date"])
+def fetch_op_sicbl(bnf_code: str) -> tuple[pd.DataFrame, str]:
+    """Fetch prescribing data from OpenPrescribing with disk cache and fallback.
+
+    Tries spending_by_sicbl (post-2022) then spending_by_ccg (legacy).
+    Returns (dataframe, source_description).
+    """
+    cache_file = _CACHE_DIR / f"op_{bnf_code}.csv"
+
+    endpoints = [
+        ("https://openprescribing.net/api/1.0/spending_by_sicbl/", "SICBL"),
+        ("https://openprescribing.net/api/1.0/spending_by_ccg/", "CCG (legacy)"),
+    ]
+
+    last_error = ""
+    for url, label in endpoints:
+        for verify in (True, False):          # retry without SSL verify if first attempt fails
+            try:
+                r = requests.get(
+                    url,
+                    params={"code": bnf_code, "format": "json"},
+                    timeout=45,
+                    verify=verify,
+                )
+                r.raise_for_status()
+                data = r.json()
+                if not data:
+                    continue
+                df = pd.DataFrame(data)
+                if "date" in df.columns:
+                    df["date"] = pd.to_datetime(df["date"])
+                df.to_csv(cache_file, index=False)
+                return df, label
+            except Exception as e:
+                last_error = str(e)
+
+    # Fall back to disk cache
+    if cache_file.exists():
+        try:
+            df = pd.read_csv(cache_file)
+            if "date" in df.columns:
+                df["date"] = pd.to_datetime(df["date"])
+            return df, "disk cache"
+        except Exception:
+            pass
+
+    return pd.DataFrame(), f"unavailable — {last_error[:120]}"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_cqc_carehomes() -> pd.DataFrame:
+    """Fetch all care home locations from the CQC public API.
+
+    Results are disk-cached; the full England dataset (~17k locations) is
+    fetched in pages of 1000 on first run and reused thereafter.
+    """
+    cache_file = _CACHE_DIR / "cqc_carehomes.csv"
+    if cache_file.exists():
+        try:
+            return pd.read_csv(cache_file)
+        except Exception:
+            pass
+
+    records, page, total = [], 1, None
+    while True:
+        try:
+            r = requests.get(
+                "https://api.cqc.org.uk/public/v1/locations",
+                params={"careHome": "Y", "perPage": 1000, "page": page},
+                timeout=30,
+                headers={"User-Agent": "PublicHealthDashboard/1.0"},
+            )
+            r.raise_for_status()
+            data = r.json()
+            locs = data.get("locations", [])
+            if not locs:
+                break
+            if total is None:
+                total = data.get("total", 0)
+            for loc in locs:
+                overall = ((loc.get("currentRatings") or {}).get("overall") or {})
+                records.append({
+                    "name":          loc.get("locationName") or loc.get("name", ""),
+                    "localAuthority": loc.get("localAuthority") or loc.get("localAuthorityName", ""),
+                    "region":        loc.get("region") or loc.get("onsRegion", ""),
+                    "numberOfBeds":  loc.get("numberOfBeds"),
+                    "rating":        overall.get("rating") or "Not yet inspected",
+                    "type":          loc.get("type") or loc.get("locationType", ""),
+                })
+            if total and len(records) >= total:
+                break
+            page += 1
+        except Exception:
+            break
+
+    if records:
+        df = pd.DataFrame(records)
+        df.to_csv(cache_file, index=False)
         return df
-    except Exception:
-        return pd.DataFrame()
+    return pd.DataFrame()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -506,80 +595,133 @@ with tab_ov:
 with tab_rf:
     st.subheader("Risk factor explorer")
     st.markdown(
-        "Select a risk factor to see how it correlates with hip fracture rates across all ICBs. "
-        "West Midlands ICBs are highlighted in orange. "
-        "OLS trendline shows the overall association."
+        "Select a risk factor to see how it correlates with hip fracture rates. "
+        "Where data is available at **ICB level**, a scatter plot against hip fracture rates is shown. "
+        "Where ICB data is absent, the indicator is shown at **local authority (County/UA) level** "
+        "with West Midlands areas in orange."
     )
 
     selected_rf = st.selectbox("Risk factor", list(RISK_INDICATORS.keys()), key="rf_sel")
     rf_info = RISK_INDICATORS[selected_rf]
 
     with st.spinner(f"Loading {selected_rf}…"):
-        rf_df = get_latest_icb(rf_info["id"], sex_filter)
+        rf_df_icb = get_latest_icb(rf_info["id"], sex_filter)
+        rf_df_la  = get_latest_area(rf_info["id"], AREA_COUNTY_UA, sex_filter)
+
+    # Decide which geography to use for the scatter: ICB preferred, LA as fallback
+    if len(rf_df_icb) >= 5:
+        rf_df      = rf_df_icb
+        geo_level  = "ICB"
+    elif len(rf_df_la) >= 5:
+        rf_df      = rf_df_la
+        geo_level  = "County / Unitary Authority"
+    else:
+        rf_df      = pd.DataFrame()
+        geo_level  = None
 
     if rf_df.empty:
         st.warning(
-            f"No data returned for **{selected_rf}** (FINGERTIPS indicator {rf_info['id']}). "
-            "This indicator may not be available at ICB level, or the ID may have changed. "
-            "Try a different indicator."
+            f"No data found for **{selected_rf}** (FINGERTIPS indicator {rf_info['id']}) "
+            "at either ICB or local authority level."
         )
     else:
-        rf_df = tag_wm(rf_df)
+        rf_df     = tag_wm(rf_df)
         rf_period = rf_df["Time period"].iloc[0] if "Time period" in rf_df.columns else "latest"
 
-        merged = (
-            hip[["Area Code", "Area Name", "Value", "Is WM", "Region"]]
-            .rename(columns={"Value": "Hip fracture rate"})
-            .merge(
-                rf_df[["Area Code", "Value"]].rename(columns={"Value": selected_rf}),
-                on="Area Code",
-                how="inner",
+        if geo_level == "ICB":
+            # ── Scatter: risk factor vs hip fracture rate (same geography) ──
+            merged = (
+                hip[["Area Code", "Area Name", "Value", "Is WM", "Region"]]
+                .rename(columns={"Value": "Hip fracture rate"})
+                .merge(
+                    rf_df[["Area Code", "Value"]].rename(columns={"Value": selected_rf}),
+                    on="Area Code",
+                    how="inner",
+                )
             )
-        )
+            if len(merged) < 5:
+                st.warning("Too few matching ICBs to plot.")
+            else:
+                fig_rf = px.scatter(
+                    merged,
+                    x=selected_rf,
+                    y="Hip fracture rate",
+                    color="Region",
+                    color_discrete_map=COLOUR_MAP,
+                    hover_name="Area Name",
+                    hover_data={"Region": False},
+                    labels={
+                        selected_rf: f"{selected_rf}  [{rf_period}]",
+                        "Hip fracture rate": "Hip fracture rate /100k (65+)",
+                    },
+                    title=f"Hip fracture rate vs {selected_rf} — ICB level",
+                )
+                add_ols_trendline(fig_rf, merged[selected_rf], merged["Hip fracture rate"])
+                fig_rf.update_traces(selector={"mode": "markers"}, marker=dict(size=10, opacity=0.78))
+                fig_rf.update_layout(height=500, legend_title_text="")
+                st.plotly_chart(fig_rf, use_container_width=True)
+                st.caption(
+                    f"Source: FINGERTIPS (OHID/UKHSA) — hip fracture indicator 22401; "
+                    f"{selected_rf} indicator {rf_info['id']}. ICB level, {sex_filter}, {rf_period}."
+                )
+                r_val = merged[["Hip fracture rate", selected_rf]].corr().iloc[0, 1]
+                st.info(correlation_summary(r_val, len(merged)))
 
-        if len(merged) < 5:
-            st.warning("Too few matching ICBs to plot meaningfully.")
+                st.markdown("**West Midlands ICBs:**")
+                wm_detail = (
+                    merged[merged["Is WM"]]
+                    .sort_values("Hip fracture rate", ascending=False)
+                    .reset_index(drop=True)[["Area Name", "Hip fracture rate", selected_rf]]
+                )
+                wm_detail["Area Name"] = wm_detail["Area Name"].apply(short_name)
+                st.dataframe(
+                    wm_detail.style.format({"Hip fracture rate": "{:.1f}", selected_rf: "{:.1f}"}),
+                    use_container_width=True,
+                )
+
         else:
-            fig_rf = px.scatter(
-                merged,
-                x=selected_rf,
-                y="Hip fracture rate",
+            # ── Bar chart: indicator at LA level (hip fracture rates not available at same geo) ──
+            st.info(
+                f"**{selected_rf}** is not available at ICB level — showing at "
+                f"**{geo_level}** level. West Midlands areas in orange.  \n"
+                "A direct scatter against hip fracture rates is not possible across different geographies."
+            )
+            rf_sorted = rf_df.sort_values("Value", ascending=False)
+            n_la = st.slider(
+                "Show top N areas", 20, len(rf_sorted), min(50, len(rf_sorted)),
+                step=10, key="rf_la_n"
+            )
+            fig_rf_la = px.bar(
+                rf_sorted.head(n_la),
+                x="Value",
+                y="Area Name",
                 color="Region",
                 color_discrete_map=COLOUR_MAP,
-                hover_name="Area Name",
-                hover_data={"Region": False},
-                labels={
-                    selected_rf: f"{selected_rf}  [{rf_period}]",
-                    "Hip fracture rate": "Hip fracture rate /100k (65+)",
-                },
-                title=f"Hip fracture rate vs {selected_rf}",
+                orientation="h",
+                labels={"Value": selected_rf, "Area Name": geo_level},
+                title=f"{selected_rf} — top {n_la} {geo_level}s ({rf_period})",
             )
-            add_ols_trendline(fig_rf, merged[selected_rf], merged["Hip fracture rate"])
-            fig_rf.update_traces(
-                selector={"mode": "markers"}, marker=dict(size=10, opacity=0.78)
+            fig_rf_la.update_layout(
+                height=max(420, n_la * 28),
+                yaxis_categoryorder="total ascending",
+                legend_title_text="",
+                margin=dict(l=220),
             )
-            fig_rf.update_layout(height=500, legend_title_text="")
-            st.plotly_chart(fig_rf, use_container_width=True)
+            st.plotly_chart(fig_rf_la, use_container_width=True)
             st.caption(
-                f"Source: FINGERTIPS (OHID/UKHSA) — hip fracture indicator 22401; "
-                f"{selected_rf} indicator {rf_info['id']}. ICB level, {sex_filter}, most recent year."
+                f"Source: FINGERTIPS (OHID/UKHSA) — indicator {rf_info['id']} ({selected_rf}). "
+                f"{geo_level} level, {sex_filter}, {rf_period}."
             )
 
-            r_val = merged[["Hip fracture rate", selected_rf]].corr().iloc[0, 1]
-            st.info(correlation_summary(r_val, len(merged)))
-
-            # WM detail table
-            st.markdown("**West Midlands ICBs:**")
-            wm_detail = (
-                merged[merged["Is WM"]]
-                .sort_values("Hip fracture rate", ascending=False)
-                .reset_index(drop=True)[["Area Name", "Hip fracture rate", selected_rf]]
-            )
-            wm_detail["Area Name"] = wm_detail["Area Name"].apply(short_name)
-            st.dataframe(
-                wm_detail.style.format({"Hip fracture rate": "{:.1f}", selected_rf: "{:.1f}"}),
-                use_container_width=True,
-            )
+            # WM summary table
+            wm_la = rf_df[rf_df["Is WM"]].sort_values("Value", ascending=False).reset_index(drop=True)
+            if not wm_la.empty:
+                st.markdown(f"**West Midlands areas ({geo_level}):**")
+                st.dataframe(
+                    wm_la[["Area Name", "Value"]].rename(columns={"Value": selected_rf})
+                    .style.format({selected_rf: "{:.1f}"}),
+                    use_container_width=True,
+                )
 
     # ── Multi-factor heatmap ──────────────────────────────────────────────────
     st.markdown("---")
@@ -660,12 +802,13 @@ Data are at **Sub-ICB Location** (SICBL) level from OpenPrescribing (NHS BSA).
     # ── Bisphosphonates ───────────────────────────────────────────────────────
     with rx_tab_bis:
         with st.spinner("Loading bisphosphonate data from OpenPrescribing…"):
-            bis = fetch_op_sicbl(OP_BISPHOSPHONATE)
+            bis, bis_source = fetch_op_sicbl(OP_BISPHOSPHONATE)
 
         if bis.empty:
             st.warning(
-                "Could not load bisphosphonate data. "
-                "The OpenPrescribing API may be temporarily unavailable."
+                f"Could not load bisphosphonate data ({bis_source}). "
+                "The OpenPrescribing API may be temporarily unavailable or the BNF code "
+                "may not match current data. Try refreshing — data is disk-cached once loaded."
             )
         else:
             bis["Is WM"] = bis["row_name"].str.contains(WM_PATTERN, case=False, na=False)
@@ -752,10 +895,13 @@ Data are at **Sub-ICB Location** (SICBL) level from OpenPrescribing (NHS BSA).
         bnf_anti = anti_options[selected_anti]
 
         with st.spinner(f"Loading {selected_anti}…"):
-            anti_df = fetch_op_sicbl(bnf_anti)
+            anti_df, anti_source = fetch_op_sicbl(bnf_anti)
 
         if anti_df.empty:
-            st.warning("No data returned. The OpenPrescribing API may be temporarily unavailable.")
+            st.warning(
+                f"No data returned for {selected_anti} ({anti_source}). "
+                "Try refreshing — data is disk-cached once loaded successfully."
+            )
         else:
             anti_df["Is WM"] = anti_df["row_name"].str.contains(WM_PATTERN, case=False, na=False)
             anti_df["Region"] = anti_df["Is WM"].map({True: "West Midlands", False: "Other England"})
@@ -830,20 +976,21 @@ Explore these on [OpenPrescribing.net](https://openprescribing.net) →
 with tab_housing:
     st.subheader("Housing, deprivation & care context")
     st.markdown(
-        "Housing quality, deprivation, and living arrangements all affect hip fracture risk. "
-        "Some indicators are only available at local authority (county/UA) level — these are "
-        "shown against LA-level data rather than ICBs."
+        "Housing quality, deprivation, living arrangements and care home provision all affect "
+        "hip fracture risk. Data are shown at the finest available geography; where only "
+        "local authority (County/UA) data exist, West Midlands LAs are highlighted in orange."
     )
 
-    h_col1, h_col2 = st.columns([1, 1])
+    # ── Section 1: Deprivation (ICB) ─────────────────────────────────────────
+    st.markdown("### Deprivation")
+    h_col1, h_col2 = st.columns(2)
 
     with h_col1:
-        st.markdown("#### Deprivation vs hip fracture rate (ICB level)")
+        st.markdown("#### IMD score vs hip fracture rate (ICB level)")
         with st.spinner("Loading deprivation data…"):
             dep_df = get_latest_icb(93553, sex_filter)
-
         if dep_df.empty:
-            st.warning("Deprivation data not available at ICB level from FINGERTIPS.")
+            st.warning("Deprivation (IMD) data not available at ICB level.")
         else:
             dep_df = tag_wm(dep_df)
             dep_merged = (
@@ -851,148 +998,302 @@ with tab_housing:
                 .rename(columns={"Value": "Hip fracture rate"})
                 .merge(
                     dep_df[["Area Code", "Value"]].rename(columns={"Value": "IMD score"}),
-                    on="Area Code",
-                    how="inner",
+                    on="Area Code", how="inner",
                 )
             )
             if len(dep_merged) >= 5:
                 fig_dep = px.scatter(
-                    dep_merged,
-                    x="IMD score",
-                    y="Hip fracture rate",
-                    color="Region",
-                    color_discrete_map=COLOUR_MAP,
+                    dep_merged, x="IMD score", y="Hip fracture rate",
+                    color="Region", color_discrete_map=COLOUR_MAP,
                     hover_name="Area Name",
                     labels={"Hip fracture rate": "Hip fracture rate /100k (65+)"},
                     title="Hip fracture rate vs Deprivation (IMD)",
                 )
                 add_ols_trendline(fig_dep, dep_merged["IMD score"], dep_merged["Hip fracture rate"])
                 fig_dep.update_traces(selector={"mode": "markers"}, marker=dict(size=10, opacity=0.78))
-                fig_dep.update_layout(height=380, legend_title_text="")
+                fig_dep.update_layout(height=400, legend_title_text="")
                 st.plotly_chart(fig_dep, use_container_width=True)
                 st.caption(
-                    "Source: FINGERTIPS (OHID/UKHSA) — hip fracture indicator 22401; "
-                    "deprivation indicator 93553 (IMD average score). ICB level, most recent year."
+                    "Source: FINGERTIPS (OHID/UKHSA) — indicator 93553 (IMD) & 22401 (hip fractures). ICB level."
                 )
                 r_dep = dep_merged[["Hip fracture rate", "IMD score"]].corr().iloc[0, 1]
                 st.info(correlation_summary(r_dep, len(dep_merged)))
-            else:
-                st.warning("Too few matching areas.")
 
     with h_col2:
-        st.markdown("#### Housing & social indicators (LA level)")
-        st.info(
-            "The indicators below are often published at local authority level only. "
-            "They are shown here for context; direct ICB mapping is not always possible."
-        )
-
-        la_options = {
-            "Fuel poverty (% households)": {"id": 90360, "area_type": AREA_COUNTY_UA},
-            "Adults with depression (% — social isolation proxy)": {"id": 848, "area_type": AREA_COUNTY_UA},
-            "Healthy life expectancy at 65": {"id": 90362, "area_type": AREA_COUNTY_UA},
-        }
-        la_sel = st.selectbox("Indicator", list(la_options.keys()), key="la_sel")
-        la_info = la_options[la_sel]
-
-        with st.spinner(f"Loading {la_sel}…"):
-            la_df = get_latest_area(la_info["id"], la_info["area_type"], sex_filter)
-
-        if la_df.empty:
-            st.warning(f"No data for '{la_sel}' (indicator {la_info['id']}). Try FINGERTIPS directly.")
+        st.markdown("#### Fuel poverty (County/UA level)")
+        with st.spinner("Loading fuel poverty data…"):
+            fuel_df = get_latest_area(90360, AREA_COUNTY_UA, sex_filter)
+        if fuel_df.empty:
+            st.warning("Fuel poverty data not available.")
         else:
-            la_df = tag_wm(la_df)
-            la_df_sorted = la_df.sort_values("Value", ascending=False).head(40)
-            fig_la = px.bar(
-                la_df_sorted,
-                x="Value",
-                y="Area Name",
-                color="Region",
-                color_discrete_map=COLOUR_MAP,
-                orientation="h",
-                labels={"Value": la_sel, "Area Name": "Area"},
-                title=f"{la_sel} — top 40 areas",
+            fuel_df = tag_wm(fuel_df)
+            fuel_sorted = fuel_df.sort_values("Value", ascending=False).head(40)
+            fig_fuel = px.bar(
+                fuel_sorted, x="Value", y="Area Name",
+                color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
+                labels={"Value": "Fuel poverty (%)", "Area Name": "Area"},
+                title="Fuel poverty — top 40 County/UA areas",
             )
-            fig_la.update_layout(
-                height=600,
+            fig_fuel.update_layout(
+                height=max(420, len(fuel_sorted) * 28),
                 yaxis_categoryorder="total ascending",
-                legend_title_text="",
-                margin=dict(l=220),
+                legend_title_text="", margin=dict(l=200),
             )
-            st.plotly_chart(fig_la, use_container_width=True)
-            st.caption(
-                f"Source: FINGERTIPS (OHID/UKHSA) — indicator {la_info['id']} ({la_sel}). "
-                "County & Unitary Authority level, most recent year."
-            )
+            st.plotly_chart(fig_fuel, use_container_width=True)
+            st.caption("Source: FINGERTIPS (OHID/UKHSA) — indicator 90360 (fuel poverty). County/UA level.")
 
-    # ── Care homes ────────────────────────────────────────────────────────────
+    # ── Section 2: Housing quality ────────────────────────────────────────────
     st.markdown("---")
-    st.subheader("Residential & nursing home context")
-    st.markdown("""
-Care home quality and availability is directly relevant to hip fracture risk in older people.
-The CQC publishes open data on registered providers:
+    st.markdown("### Housing quality & overcrowding")
 
-**CQC API** — explore West Midlands care homes:
-```
-https://api.cqc.org.uk/public/v1/providers?region=West+Midlands&careHomeYN=Y
-```
+    hq_options = {
+        "Overcrowded households (%)": 93262,
+        "Adults with depression (% — social isolation proxy)": 848,
+        "Healthy life expectancy at 65 (years)": 90362,
+        "Permanent admissions to residential/nursing care (per 100k 65+)": 92313,
+    }
+    hq_sel = st.selectbox("Indicator", list(hq_options.keys()), key="hq_sel")
+    hq_id = hq_options[hq_sel]
 
-**Key signals to investigate from CQC data:**
+    with st.spinner(f"Loading {hq_sel}…"):
+        # Try ICB first, fall back to County/UA
+        hq_df = get_latest_icb(hq_id, sex_filter)
+        hq_geo = "ICB"
+        if len(hq_df) < 5:
+            hq_df = get_latest_area(hq_id, AREA_COUNTY_UA, sex_filter)
+            hq_geo = "County / Unitary Authority"
 
-| Signal | Why it matters |
-|---|---|
-| % beds in homes rated Good/Outstanding | Poor-quality homes may have inadequate fall prevention |
-| Nurse-staffed (nursing home) vs residential beds per 1,000 aged 75+ | Availability shapes whether frail people receive adequate clinical support |
-| CQC inspection history & enforcement actions | Indicator of sustained quality problems |
-| Bed vacancy rates | High vacancies may reflect access barriers, pushing frail people into home care without support |
-
-**FINGERTIPS indicators for care placements:**
-- [Permanent admissions to residential/nursing care](https://fingertips.phe.org.uk) (indicator 92313 — older people)
-- [Delayed transfers of care from hospital](https://fingertips.phe.org.uk)
-""")
-
-    # ── Multigenerational / single-person households ───────────────────────────
-    st.markdown("---")
-    st.subheader("Living arrangements")
-    st.markdown("""
-Living alone is both a risk factor for falls (no one to call for help) and delays in treatment
-after a fall. Multigenerational households can be protective.
-
-Census 2021 (ONS) data on household composition is available at local authority level:
-- [ONS Nomis — Household composition by age](https://www.nomisweb.co.uk)
-- [ONS Census 2021 — TS003 Household composition](https://www.ons.gov.uk/census)
-
-FINGERTIPS indicator **93451** ("Older people living alone") may provide a proxy at some geographies.
-""")
-    with st.spinner("Checking for older people living alone indicator…"):
-        alone_df = get_latest_icb(93451, sex_filter)
-    if not alone_df.empty:
-        alone_df = tag_wm(alone_df)
-        fig_alone = px.bar(
-            alone_df.sort_values("Value", ascending=False).head(40),
-            x="Value",
-            y="Area Name",
-            color="Region",
-            color_discrete_map=COLOUR_MAP,
-            orientation="h",
-            labels={"Value": "Older people living alone (%)", "Area Name": "ICB"},
-            title="Older people living alone — top 40 ICBs",
-        )
-        fig_alone.update_layout(
-            height=600,
-            yaxis_categoryorder="total ascending",
-            legend_title_text="",
-            margin=dict(l=260),
-        )
-        st.plotly_chart(fig_alone, use_container_width=True)
-        st.caption(
-            "Source: FINGERTIPS (OHID/UKHSA) — indicator 93451 (older people living alone). "
-            f"ICB level, {sex_filter}, most recent year."
-        )
+    if hq_df.empty:
+        st.warning(f"No data available for '{hq_sel}' (indicator {hq_id}).")
     else:
-        st.info(
-            "Indicator 93451 not available at ICB level. "
-            "Use ONS Census 2021 (TS003) for LA-level household composition data."
+        hq_df = tag_wm(hq_df)
+        hq_sorted = hq_df.sort_values("Value", ascending=False).head(50)
+        hq_period = hq_df["Time period"].iloc[0] if "Time period" in hq_df.columns else "latest"
+        fig_hq = px.bar(
+            hq_sorted, x="Value", y="Area Name",
+            color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
+            labels={"Value": hq_sel, "Area Name": hq_geo},
+            title=f"{hq_sel} — top 50 {hq_geo}s ({hq_period})",
         )
+        fig_hq.update_layout(
+            height=max(420, len(hq_sorted) * 28),
+            yaxis_categoryorder="total ascending",
+            legend_title_text="", margin=dict(l=220),
+        )
+        st.plotly_chart(fig_hq, use_container_width=True)
+        st.caption(
+            f"Source: FINGERTIPS (OHID/UKHSA) — indicator {hq_id} ({hq_sel}). "
+            f"{hq_geo} level, {sex_filter}, {hq_period}."
+        )
+
+    # ── Section 3: Living arrangements ───────────────────────────────────────
+    st.markdown("---")
+    st.markdown("### Living arrangements")
+    st.markdown(
+        "Living alone is a risk factor for falls (no one to call for help) "
+        "and delays treatment after a fall."
+    )
+
+    alone_col1, alone_col2 = st.columns(2)
+
+    with alone_col1:
+        st.markdown("#### Older people living alone — FINGERTIPS")
+        with st.spinner("Loading older people living alone…"):
+            alone_df = get_latest_icb(93451, sex_filter)
+            alone_geo = "ICB"
+            if len(alone_df) < 5:
+                alone_df = get_latest_area(93451, AREA_COUNTY_UA, sex_filter)
+                alone_geo = "County / UA"
+
+        if not alone_df.empty:
+            alone_df = tag_wm(alone_df)
+            alone_period = alone_df["Time period"].iloc[0] if "Time period" in alone_df.columns else "latest"
+            fig_alone = px.bar(
+                alone_df.sort_values("Value", ascending=False).head(40),
+                x="Value", y="Area Name",
+                color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
+                labels={"Value": "Older people living alone (%)", "Area Name": alone_geo},
+                title=f"Older people living alone — top 40 {alone_geo}s",
+            )
+            fig_alone.update_layout(
+                height=max(420, 40 * 28),
+                yaxis_categoryorder="total ascending",
+                legend_title_text="", margin=dict(l=230),
+            )
+            st.plotly_chart(fig_alone, use_container_width=True)
+            st.caption(
+                f"Source: FINGERTIPS (OHID/UKHSA) — indicator 93451. "
+                f"{alone_geo} level, {sex_filter}, {alone_period}."
+            )
+        else:
+            st.info("Indicator 93451 not available. Try ONS Census 2021 (TS003) via Nomis.")
+
+    with alone_col2:
+        st.markdown("#### ONS Census 2021 — single-person households (65+)")
+        st.markdown(
+            "The ONS publishes household composition by age at local authority level "
+            "from Census 2021. The Nomis API provides this programmatically:"
+        )
+        with st.spinner("Fetching Census 2021 household composition from Nomis…"):
+            # TS007A: Age by sex — used with TS003 household composition
+            # Nomis dataset NM_2084_1 = Census 2021 household composition (TS003)
+            nomis_url = (
+                "https://www.nomisweb.co.uk/api/v01/dataset/NM_2084_1.data.csv"
+                "?geography=TYPE464"          # lower-tier local authority
+                "&c2021_hhcomp_12=7"          # One-person household: Aged 66+
+                "&measures=20100"             # Count
+                "&select=geography_name,obs_value"
+            )
+            try:
+                nomis_r = requests.get(nomis_url, timeout=30)
+                nomis_r.raise_for_status()
+                nomis_df = pd.read_csv(StringIO(nomis_r.text))
+                nomis_df.columns = [c.strip() for c in nomis_df.columns]
+                # Rename to standard cols
+                name_col = [c for c in nomis_df.columns if "name" in c.lower()]
+                val_col  = [c for c in nomis_df.columns if "obs" in c.lower() or "value" in c.lower()]
+                if name_col and val_col:
+                    nomis_df = nomis_df.rename(columns={name_col[0]: "Area Name", val_col[0]: "Value"})
+                    nomis_df["Value"] = pd.to_numeric(nomis_df["Value"], errors="coerce")
+                    nomis_df = nomis_df[nomis_df["Value"].notna()]
+                    nomis_df = tag_wm(nomis_df)
+                    top_nomis = nomis_df.sort_values("Value", ascending=False).head(40)
+                    fig_nomis = px.bar(
+                        top_nomis, x="Value", y="Area Name",
+                        color="Region", color_discrete_map=COLOUR_MAP, orientation="h",
+                        labels={"Value": "Single-person households aged 66+ (count)", "Area Name": "LA"},
+                        title="Single-person households aged 66+ — top 40 LAs",
+                    )
+                    fig_nomis.update_layout(
+                        height=max(420, len(top_nomis) * 28),
+                        yaxis_categoryorder="total ascending",
+                        legend_title_text="", margin=dict(l=220),
+                    )
+                    st.plotly_chart(fig_nomis, use_container_width=True)
+                    st.caption(
+                        "Source: ONS Census 2021 (TS003 via Nomis) — one-person households aged 66+. "
+                        "Lower-tier local authority level."
+                    )
+                else:
+                    raise ValueError("Unexpected column names")
+            except Exception as e:
+                st.info(
+                    f"Could not fetch Census 2021 data automatically ({str(e)[:80]}). "
+                    "Download manually from [ONS Nomis — TS003](https://www.nomisweb.co.uk)."
+                )
+
+    # ── Section 4: CQC care home data ────────────────────────────────────────
+    st.markdown("---")
+    st.markdown("### Care home provision & quality (CQC)")
+    st.markdown(
+        "Poor-quality care homes and low bed availability may increase hip fracture risk. "
+        "Data from the CQC public API — **first load fetches ~17,000 locations and caches to disk** "
+        "(subsequent loads are instant)."
+    )
+
+    if st.button("Load CQC care home data", key="cqc_btn"):
+        with st.spinner("Fetching care home data from CQC API (this may take ~30 seconds on first run)…"):
+            cqc_df = fetch_cqc_carehomes()
+
+        if cqc_df.empty:
+            st.warning(
+                "Could not fetch CQC data. The API may be temporarily unavailable. "
+                "Try again — data is disk-cached once loaded."
+            )
+        else:
+            cqc_df = cqc_df.copy()
+            cqc_df["Is WM"] = cqc_df["localAuthority"].str.contains(WM_PATTERN, case=False, na=False) | \
+                              cqc_df["region"].str.contains("West Midlands", case=False, na=False)
+            cqc_df["Area"] = cqc_df["Is WM"].map({True: "West Midlands", False: "Other England"})
+
+            # Normalise ratings
+            rating_order = ["Outstanding", "Good", "Requires improvement", "Inadequate", "Not yet inspected"]
+            cqc_df["rating"] = cqc_df["rating"].fillna("Not yet inspected")
+
+            cqc_col1, cqc_col2 = st.columns(2)
+
+            with cqc_col1:
+                st.markdown("#### Ratings distribution — WM vs England")
+                rating_counts = (
+                    cqc_df.groupby(["Area", "rating"]).size()
+                    .reset_index(name="count")
+                )
+                # % within each area group
+                totals = rating_counts.groupby("Area")["count"].transform("sum")
+                rating_counts["pct"] = rating_counts["count"] / totals * 100
+                rating_counts["rating"] = pd.Categorical(rating_counts["rating"], categories=rating_order, ordered=True)
+                rating_counts = rating_counts.sort_values("rating")
+
+                fig_ratings = px.bar(
+                    rating_counts,
+                    x="pct", y="Area", color="rating",
+                    orientation="h", barmode="stack",
+                    color_discrete_map={
+                        "Outstanding":          "#1a7741",
+                        "Good":                 "#78c15a",
+                        "Requires improvement": "#f5a623",
+                        "Inadequate":           "#d0021b",
+                        "Not yet inspected":    "#aaaaaa",
+                    },
+                    labels={"pct": "% of care homes", "Area": "", "rating": "CQC rating"},
+                    title="CQC ratings — West Midlands vs England",
+                )
+                fig_ratings.update_layout(height=280, legend_title_text="")
+                st.plotly_chart(fig_ratings, use_container_width=True)
+                st.caption("Source: CQC public API (api.cqc.org.uk). Care home locations, all England.")
+
+            with cqc_col2:
+                st.markdown("#### % homes rated Good or Outstanding by LA (WM)")
+                wm_cqc = cqc_df[cqc_df["Is WM"]].copy()
+                if not wm_cqc.empty:
+                    wm_cqc["good_outstanding"] = wm_cqc["rating"].isin(["Outstanding", "Good"])
+                    la_summary = (
+                        wm_cqc.groupby("localAuthority")
+                        .agg(total=("rating", "count"),
+                             good_pct=("good_outstanding", lambda x: x.mean() * 100),
+                             total_beds=("numberOfBeds", "sum"))
+                        .reset_index()
+                        .sort_values("good_pct", ascending=True)
+                    )
+                    fig_la_cqc = px.bar(
+                        la_summary, x="good_pct", y="localAuthority",
+                        orientation="h",
+                        color_discrete_sequence=[WM_COLOUR],
+                        hover_data={"total": True, "total_beds": True},
+                        labels={"good_pct": "% rated Good/Outstanding", "localAuthority": "Local Authority",
+                                "total": "No. of homes", "total_beds": "Total beds"},
+                        title="Care home quality — West Midlands LAs",
+                    )
+                    fig_la_cqc.update_layout(
+                        height=max(320, len(la_summary) * 30),
+                        yaxis_categoryorder="total ascending",
+                        margin=dict(l=180),
+                    )
+                    st.plotly_chart(fig_la_cqc, use_container_width=True)
+                    st.caption("Source: CQC public API. West Midlands care homes only.")
+                else:
+                    st.info("No West Midlands care homes identified — check area name matching.")
+
+            # Beds per LA summary table
+            st.markdown("**West Midlands care home summary by local authority:**")
+            if not wm_cqc.empty:
+                wm_summary_tbl = (
+                    wm_cqc.groupby("localAuthority")
+                    .agg(
+                        Homes=("rating", "count"),
+                        Beds=("numberOfBeds", "sum"),
+                        Outstanding=("rating", lambda x: (x == "Outstanding").sum()),
+                        Good=("rating", lambda x: (x == "Good").sum()),
+                        Requires_improvement=("rating", lambda x: (x == "Requires improvement").sum()),
+                        Inadequate=("rating", lambda x: (x == "Inadequate").sum()),
+                    )
+                    .reset_index()
+                    .rename(columns={"localAuthority": "Local Authority", "Requires_improvement": "Requires improvement"})
+                    .sort_values("Homes", ascending=False)
+                )
+                st.dataframe(wm_summary_tbl, use_container_width=True)
+    else:
+        st.info("Click the button above to load CQC care home data (disk-cached after first load).")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
