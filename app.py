@@ -11,13 +11,19 @@ Run with:  streamlit run app.py
 import warnings
 warnings.filterwarnings("ignore")  # suppress NumPy 2.0 compat warnings from older packages
 
+import os
 from io import StringIO
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+
+# Persistent disk cache directory — survives Streamlit restarts and API outages
+_CACHE_DIR = Path(__file__).parent / "cache"
+_CACHE_DIR.mkdir(exist_ok=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -132,7 +138,13 @@ COLOUR_MAP   = {"West Midlands": WM_COLOUR, "Other England": OTHER_COLOUR}
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fingertips_csv(indicator_id: int, area_type_id: int) -> pd.DataFrame:
-    """Raw CSV fetch from FINGERTIPS for a given indicator + area type."""
+    """Fetch indicator data from FINGERTIPS with persistent disk-cache fallback.
+
+    On success the response is written to cache/fingertips_{id}_{area}.csv so
+    that subsequent runs (or runs when the API is unreachable) can use the
+    cached copy instead of failing entirely.
+    """
+    cache_file = _CACHE_DIR / f"fingertips_{indicator_id}_{area_type_id}.csv"
     url = (
         f"{FINGERTIPS_BASE}/all_data/csv/by_indicator_id"
         f"?indicator_ids={indicator_id}"
@@ -143,8 +155,21 @@ def _fingertips_csv(indicator_id: int, area_type_id: int) -> pd.DataFrame:
         r.raise_for_status()
         df = pd.read_csv(StringIO(r.text))
         df.columns = [c.strip() for c in df.columns]
+        # Persist to disk so future runs can fall back to this copy
+        df.to_csv(cache_file, index=False)
         return df
     except Exception:
+        if cache_file.exists():
+            try:
+                df = pd.read_csv(cache_file)
+                df.columns = [c.strip() for c in df.columns]
+                st.toast(
+                    f"FINGERTIPS API unreachable — using cached data for indicator {indicator_id}.",
+                    icon="⚠️",
+                )
+                return df
+            except Exception:
+                pass
         return pd.DataFrame()
 
 
@@ -364,7 +389,7 @@ with tab_ov:
 
     # ── Bar chart ─────────────────────────────────────────────────────────────
     n_show = st.slider(
-        "Show top N ICBs", 20, n_total, min(60, n_total), step=10, key="bar_n"
+        "Show top N ICBs", 10, n_total, 10, step=10, key="bar_n"
     )
     period_label = hip["Time period"].iloc[0] if "Time period" in hip.columns else "latest"
     plot_df = hip.nlargest(n_show, "Value").copy()
@@ -388,7 +413,7 @@ with tab_ov:
         annotation_position="top right",
     )
     fig.update_layout(
-        height=max(400, n_show * 18),
+        height=max(420, n_show * 32),
         yaxis_categoryorder="total ascending",
         legend_title_text="",
         margin=dict(l=260),
