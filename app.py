@@ -333,10 +333,16 @@ def fetch_op_sicbl(bnf_code: str) -> tuple[pd.DataFrame, str]:
         except Exception as e:
             last_error = str(e)
 
-    # Fall back to disk cache
+    # Fall back to disk cache — handles both CSV and JSON-saved-as-csv files
     if cache_file.exists():
         try:
-            df = pd.read_csv(cache_file)
+            raw = cache_file.read_text(encoding="utf-8").strip()
+            if raw.startswith("[") or raw.startswith("{"):
+                import json
+                data = json.loads(raw)
+                df = pd.DataFrame(data if isinstance(data, list) else [data])
+            else:
+                df = pd.read_csv(cache_file)
             if "date" in df.columns:
                 df["date"] = pd.to_datetime(df["date"])
             return df, "disk cache"
